@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solden 波形ビューア</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #101418; color: #e8eef2; }
+  header { padding: 12px 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0 12px 0 0; }
+  button { font-size: 15px; padding: 8px 16px; border: none; border-radius: 6px; background: #2f7dd1; color: #fff; cursor: pointer; }
+  button:disabled { background: #555; cursor: default; }
+  #status { font-size: 14px; color: #9fb3c2; }
+  #values { font-size: 14px; margin-left: auto; font-variant-numeric: tabular-nums; }
+  canvas { display: block; width: 100%; height: 70vh; background: #0b0e11; }
+  .legend { padding: 8px 16px; font-size: 13px; color: #9fb3c2; }
+  .max { color: #ff8a65; } .min { color: #4fc3f7; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Solden 波形ビューア</h1>
+  <button id="connectBtn">接続する</button>
+  <button id="disconnectBtn" disabled>切断</button>
+  <span id="status">未接続</span>
+  <span id="values">最大: - / 最小: -</span>
+</header>
+<canvas id="chart"></canvas>
+<div class="legend">
+  <span class="max">━ 最大値</span>（離したとき上に跳ねる）
+  <span class="min">━ 最小値</span>（押したとき下に下がる）
+  点線：何もしていないときの値（基準）
+</div>
+
+<script>
+// ===== ESP32側のコードと同じUUID =====
+const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const CHAR_UUID    = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+
+const MAX_POINTS = 200;   // 50msごと × 200点 = 約10秒分を表示
+const ADC_MAX = 4095;
+
+let device = null;
+let maxData = [];
+let minData = [];
+let baseline = null;      // 最初の数秒の平均を基準線にする
+let baselineSamples = [];
+
+const statusEl = document.getElementById("status");
+const valuesEl = document.getElementById("values");
+const connectBtn = document.getElementById("connectBtn");
+const disconnectBtn = document.getElementById("disconnectBtn");
+const canvas = document.getElementById("chart");
+const ctx = canvas.getContext("2d");
+
+// ===== 接続 =====
+connectBtn.addEventListener("click", async () => {
+  if (!navigator.bluetooth) {
+    statusEl.textContent = "このブラウザはWeb Bluetoothに対応していません（ChromeかEdgeで開いてください）";
+    return;
+  }
+  try {
+    statusEl.textContent = "機器を探しています…";
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: "Solden" }],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+
+    statusEl.textContent = "接続中…";
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    const ch = await service.getCharacteristic(CHAR_UUID);
+
+    ch.addEventListener("characteristicvaluechanged", onData);
+    await ch.startNotifications();
+
+    statusEl.textContent = "受信中";
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = false;
+  } catch (e) {
+    statusEl.textContent = "エラー: " + e.message;
+  }
+});
+
+disconnectBtn.addEventListener("click", () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+});
+
+function onDisconnected() {
+  statusEl.textContent = "切断されました";
+  connectBtn.disabled = false;
+  disconnectBtn.disabled = true;
+}
+
+// ===== データ受信：「最大,最小」という文字列を数字に分ける =====
+const decoder = new TextDecoder("utf-8");
+function onData(event) {
+  const text = decoder.decode(event.target.value);   // 例: "3000,2270"
+  const parts = text.split(",");
+  if (parts.length !== 2) return;
+  const mx = parseInt(parts[0], 10);
+  const mn = parseInt(parts[1], 10);
+  if (isNaN(mx) || isNaN(mn)) return;
+
+  maxData.push(mx);
+  minData.push(mn);
+  if (maxData.length > MAX_POINTS) { maxData.shift(); minData.shift(); }
+
+  // 最初の40回分（約2秒）の平均を基準線にする
+  if (baseline === null) {
+    baselineSamples.push((mx + mn) / 2);
+    if (baselineSamples.length >= 40) {
+      baseline = baselineSamples.reduce((a, b) => a + b, 0) / baselineSamples.length;
+    }
+  }
+
+  valuesEl.textContent = `最大: ${mx} / 最小: ${mn}`;
+}
+
+// ===== グラフを描く =====
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = canvas.clientWidth * dpr;
+  canvas.height = canvas.clientHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
+
+function yOf(v, h) {
+  // 0〜4095 を 画面の下〜上 に変換
+  return h - (v / ADC_MAX) * h;
+}
+
+function draw() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+
+  // 目盛り線（0, 1024, 2048, 3072, 4095）
+  ctx.strokeStyle = "#222a31";
+  ctx.fillStyle = "#5d6f7c";
+  ctx.font = "12px sans-serif";
+  ctx.lineWidth = 1;
+  for (const v of [0, 1024, 2048, 3072, 4095]) {
+    const y = yOf(v, h);
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.fillText(v, 4, Math.min(Math.max(y - 3, 12), h - 3));
+  }
+
+  // 基準線（点線）
+  if (baseline !== null) {
+    ctx.setLineDash([6, 6]);
+    ctx.strokeStyle = "#7d8b96";
+    const y = yOf(baseline, h);
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  const n = maxData.length;
+  if (n >= 2) {
+    const dx = w / (MAX_POINTS - 1);
+    const x0 = w - (n - 1) * dx;   // 新しいデータが右端に来るようにする
+
+    // 最大と最小の間を薄く塗る
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) ctx.lineTo(x0 + i * dx, yOf(maxData[i], h));
+    for (let i = n - 1; i >= 0; i--) ctx.lineTo(x0 + i * dx, yOf(minData[i], h));
+    ctx.closePath(); ctx.fill();
+
+    drawLine(maxData, "#ff8a65", x0, dx, h);
+    drawLine(minData, "#4fc3f7", x0, dx, h);
+  }
+
+  requestAnimationFrame(draw);
+}
+
+function drawLine(data, color, x0, dx, h) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  data.forEach((v, i) => {
+    const x = x0 + i * dx, y = yOf(v, h);
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
